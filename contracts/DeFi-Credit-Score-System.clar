@@ -5,6 +5,7 @@
 (define-constant ERR-LOAN-NOT-FOUND (err u104))
 (define-constant ERR-LOAN-ALREADY-REPAID (err u105))
 (define-constant ERR-INSUFFICIENT-SCORE (err u106))
+(define-constant ERR-HISTORY-NOT-FOUND (err u107))
 
 (define-constant ADMIN-ADDRESS 'SP2J6ZY48GV1EZ5V2V5RB9MP66SW86PYKKNRV9EJ7)
 (define-constant MIN-CREDIT-SCORE u300)
@@ -37,6 +38,20 @@
 )
 
 (define-data-var loan-counter uint u0)
+(define-data-var history-counter uint u0)
+
+(define-map CreditHistory
+    uint
+    {
+        user: principal,
+        event-type: (string-ascii 20),
+        score-before: uint,
+        score-after: uint,
+        amount: (optional uint),
+        loan-id: (optional uint),
+        timestamp: uint,
+    }
+)
 
 (define-private (min
         (a uint)
@@ -58,6 +73,29 @@
     )
 )
 
+(define-private (record-credit-event
+        (user principal)
+        (event-type (string-ascii 20))
+        (score-before uint)
+        (score-after uint)
+        (amount (optional uint))
+        (loan-id (optional uint))
+    )
+    (begin
+        (var-set history-counter (+ (var-get history-counter) u1))
+        (map-set CreditHistory (var-get history-counter) {
+            user: user,
+            event-type: event-type,
+            score-before: score-before,
+            score-after: score-after,
+            amount: amount,
+            loan-id: loan-id,
+            timestamp: burn-block-height,
+        })
+        (var-get history-counter)
+    )
+)
+
 (define-read-only (get-credit-score (user principal))
     (match (map-get? UserCreditScores user)
         score-data (ok score-data)
@@ -70,12 +108,14 @@
         (asserts! (is-none (map-get? UserCreditScores caller))
             (err ERR-INVALID-SCORE)
         )
-        (ok (map-set UserCreditScores caller {
+        (map-set UserCreditScores caller {
             score: INITIAL-CREDIT-SCORE,
             total-loans: u0,
             repaid-loans: u0,
             last-update: burn-block-height,
-        }))
+        })
+        (record-credit-event caller "INIT" u0 INITIAL-CREDIT-SCORE none none)
+        (ok true)
     )
 )
 
@@ -102,6 +142,10 @@
         })
         (map-set UserCreditScores caller
             (merge user-data { total-loans: (+ (get total-loans user-data) u1) })
+        )
+        (record-credit-event caller "LOAN" (get score user-data)
+            (get score user-data) (some amount)
+            (some (var-get loan-counter))
         )
         (ok (var-get loan-counter))
     )
@@ -132,6 +176,9 @@
                     repaid-loans: (+ (get repaid-loans user-data) u1),
                     last-update: current-time,
                 })
+            )
+            (record-credit-event caller "REPAY" (get score user-data) new-score
+                (some (get amount loan)) (some loan-id)
             )
             (ok new-score)
         )
@@ -175,13 +222,30 @@
             (err ERR-INVALID-SCORE)
         )
         (match (map-get? UserCreditScores user)
-            user-data (ok (map-set UserCreditScores user
-                (merge user-data {
-                    score: new-score,
-                    last-update: burn-block-height,
-                })
-            ))
+            user-data (begin
+                (map-set UserCreditScores user
+                    (merge user-data {
+                        score: new-score,
+                        last-update: burn-block-height,
+                    })
+                )
+                (record-credit-event user "ADMIN_UPDATE" (get score user-data)
+                    new-score none none
+                )
+                (ok true)
+            )
             (err ERR-USER-NOT-FOUND)
         )
     )
+)
+
+(define-read-only (get-credit-history (history-id uint))
+    (match (map-get? CreditHistory history-id)
+        history-data (ok history-data)
+        (err ERR-HISTORY-NOT-FOUND)
+    )
+)
+
+(define-read-only (get-total-history-count)
+    (ok (var-get history-counter))
 )

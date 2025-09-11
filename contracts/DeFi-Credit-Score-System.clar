@@ -6,6 +6,10 @@
 (define-constant ERR-LOAN-ALREADY-REPAID (err u105))
 (define-constant ERR-INSUFFICIENT-SCORE (err u106))
 (define-constant ERR-HISTORY-NOT-FOUND (err u107))
+(define-constant ERR-INSUFFICIENT-COLLATERAL (err u108))
+(define-constant ERR-COLLATERAL-NOT-FOUND (err u109))
+(define-constant ERR-LOAN-NOT-LIQUIDATABLE (err u110))
+(define-constant ERR-TRANSFER-FAILED (err u111))
 
 (define-constant ADMIN-ADDRESS 'SP2J6ZY48GV1EZ5V2V5RB9MP66SW86PYKKNRV9EJ7)
 (define-constant MIN-CREDIT-SCORE u300)
@@ -13,6 +17,9 @@
 (define-constant INITIAL-CREDIT-SCORE u500)
 (define-constant SCORE-INCREMENT u10)
 (define-constant SCORE-DECREMENT u20)
+(define-constant COLLATERAL-RATIO u150)
+(define-constant LIQUIDATION-THRESHOLD u120)
+(define-constant LIQUIDATION-PENALTY u10)
 
 (define-data-var contract-owner principal ADMIN-ADDRESS)
 
@@ -39,6 +46,16 @@
 
 (define-data-var loan-counter uint u0)
 (define-data-var history-counter uint u0)
+
+(define-map LoanCollateral
+    uint
+    {
+        collateral-amount: uint,
+        collateral-type: (string-ascii 10),
+        locked: bool,
+        liquidated: bool,
+    }
+)
 
 (define-map CreditHistory
     uint
@@ -248,4 +265,165 @@
 
 (define-read-only (get-total-history-count)
     (ok (var-get history-counter))
+)
+
+(define-public (request-collateralized-loan
+        (amount uint)
+        (duration uint)
+        (collateral-amount uint)
+    )
+    (let (
+            (caller tx-sender)
+            (current-time burn-block-height)
+            (required-collateral (/ (* amount COLLATERAL-RATIO) u100))
+            (user-data (unwrap! (map-get? UserCreditScores caller) (err ERR-USER-NOT-FOUND)))
+        )
+        (asserts! (>= (get score user-data) u200) (err ERR-INSUFFICIENT-SCORE))
+        (asserts! (> amount u0) (err ERR-INVALID-AMOUNT))
+        (asserts! (>= collateral-amount required-collateral)
+            (err ERR-INSUFFICIENT-COLLATERAL)
+        )
+        (match (stx-transfer? collateral-amount caller (as-contract tx-sender))
+            success (begin
+                (var-set loan-counter (+ (var-get loan-counter) u1))
+                (map-set Loans (var-get loan-counter) {
+                    borrower: caller,
+                    amount: amount,
+                    due-date: (+ current-time duration),
+                    repaid: false,
+                    repayment-date: none,
+                })
+                (map-set LoanCollateral (var-get loan-counter) {
+                    collateral-amount: collateral-amount,
+                    collateral-type: "STX",
+                    locked: true,
+                    liquidated: false,
+                })
+                (map-set UserCreditScores caller
+                    (merge user-data { total-loans: (+ (get total-loans user-data) u1) })
+                )
+                (record-credit-event caller "COLL_LOAN" (get score user-data)
+                    (get score user-data) (some amount)
+                    (some (var-get loan-counter))
+                )
+                (ok (var-get loan-counter))
+            )
+            error (err ERR-TRANSFER-FAILED)
+        )
+    )
+)
+
+(define-public (repay-collateralized-loan (loan-id uint))
+    (let (
+            (caller tx-sender)
+            (loan (unwrap! (map-get? Loans loan-id) (err ERR-LOAN-NOT-FOUND)))
+            (collateral (unwrap! (map-get? LoanCollateral loan-id)
+                (err ERR-COLLATERAL-NOT-FOUND)
+            ))
+            (current-time burn-block-height)
+            (user-data (unwrap! (map-get? UserCreditScores caller) (err ERR-USER-NOT-FOUND)))
+        )
+        (asserts! (not (get repaid loan)) (err ERR-LOAN-ALREADY-REPAID))
+        (asserts! (is-eq caller (get borrower loan)) (err ERR-NOT-AUTHORIZED))
+        (asserts! (get locked collateral) (err ERR-COLLATERAL-NOT-FOUND))
+        (let ((new-score (if (<= current-time (get due-date loan))
+                (min MAX-CREDIT-SCORE (+ (get score user-data) SCORE-INCREMENT))
+                (max MIN-CREDIT-SCORE (- (get score user-data) SCORE-DECREMENT))
+            )))
+            (match (as-contract (stx-transfer? (get collateral-amount collateral) tx-sender caller))
+                success (begin
+                    (map-set Loans loan-id
+                        (merge loan {
+                            repaid: true,
+                            repayment-date: (some current-time),
+                        })
+                    )
+                    (map-set LoanCollateral loan-id
+                        (merge collateral { locked: false })
+                    )
+                    (map-set UserCreditScores caller
+                        (merge user-data {
+                            score: new-score,
+                            repaid-loans: (+ (get repaid-loans user-data) u1),
+                            last-update: current-time,
+                        })
+                    )
+                    (record-credit-event caller "COLL_REPAY"
+                        (get score user-data) new-score
+                        (some (get amount loan)) (some loan-id)
+                    )
+                    (ok new-score)
+                )
+                error (err ERR-TRANSFER-FAILED)
+            )
+        )
+    )
+)
+
+(define-public (liquidate-loan (loan-id uint))
+    (let (
+            (caller tx-sender)
+            (loan (unwrap! (map-get? Loans loan-id) (err ERR-LOAN-NOT-FOUND)))
+            (collateral (unwrap! (map-get? LoanCollateral loan-id)
+                (err ERR-COLLATERAL-NOT-FOUND)
+            ))
+            (current-time burn-block-height)
+        )
+        (asserts! (not (get repaid loan)) (err ERR-LOAN-ALREADY-REPAID))
+        (asserts! (get locked collateral) (err ERR-COLLATERAL-NOT-FOUND))
+        (asserts! (> current-time (+ (get due-date loan) u144))
+            (err ERR-LOAN-NOT-LIQUIDATABLE)
+        )
+        (let (
+                (liquidation-amount (get collateral-amount collateral))
+                (penalty-amount (/ (* liquidation-amount LIQUIDATION-PENALTY) u100))
+                (liquidator-reward (- liquidation-amount penalty-amount))
+            )
+            (match (as-contract (stx-transfer? liquidator-reward tx-sender caller))
+                success (begin
+                    (map-set LoanCollateral loan-id
+                        (merge collateral {
+                            locked: false,
+                            liquidated: true,
+                        })
+                    )
+                    (map-set Loans loan-id
+                        (merge loan {
+                            repaid: true,
+                            repayment-date: (some current-time),
+                        })
+                    )
+                    (record-credit-event (get borrower loan) "LIQUIDATION" u0 u0
+                        (some (get amount loan)) (some loan-id)
+                    )
+                    (ok liquidator-reward)
+                )
+                error (err ERR-TRANSFER-FAILED)
+            )
+        )
+    )
+)
+
+(define-read-only (get-collateral-details (loan-id uint))
+    (match (map-get? LoanCollateral loan-id)
+        collateral-data (ok collateral-data)
+        (err ERR-COLLATERAL-NOT-FOUND)
+    )
+)
+
+(define-read-only (is-loan-liquidatable (loan-id uint))
+    (match (map-get? Loans loan-id)
+        loan-data (begin
+            (match (map-get? LoanCollateral loan-id)
+                collateral-data (ok (and
+                    (not (get repaid loan-data))
+                    (get locked collateral-data)
+                    (not (get liquidated collateral-data))
+                    (> burn-block-height (+ (get due-date loan-data) u144))
+                ))
+                (err ERR-COLLATERAL-NOT-FOUND)
+            )
+        )
+        (err ERR-LOAN-NOT-FOUND)
+    )
 )

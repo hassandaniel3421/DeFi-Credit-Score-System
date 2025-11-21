@@ -88,6 +88,11 @@
     }
 )
 
+(define-map UserLatestHistory
+    principal
+    uint
+)
+
 ;; Analytics Data Maps
 (define-map CreditScoreTrends
     principal
@@ -156,16 +161,19 @@
     )
     (begin
         (var-set history-counter (+ (var-get history-counter) u1))
-        (map-set CreditHistory (var-get history-counter) {
-            user: user,
-            event-type: event-type,
-            score-before: score-before,
-            score-after: score-after,
-            amount: amount,
-            loan-id: loan-id,
-            timestamp: burn-block-height,
-        })
-        (var-get history-counter)
+        (let ((history-id (var-get history-counter)))
+            (map-set CreditHistory history-id {
+                user: user,
+                event-type: event-type,
+                score-before: score-before,
+                score-after: score-after,
+                amount: amount,
+                loan-id: loan-id,
+                timestamp: burn-block-height,
+            })
+            (map-set UserLatestHistory user history-id)
+            history-id
+        )
     )
 )
 
@@ -321,6 +329,25 @@
 
 (define-read-only (get-total-history-count)
     (ok (var-get history-counter))
+)
+
+(define-read-only (get-latest-user-history (user principal))
+    (match (map-get? UserLatestHistory user)
+        history-id (match (map-get? CreditHistory history-id)
+            history-data (ok {
+                id: history-id,
+                user: (get user history-data),
+                event-type: (get event-type history-data),
+                score-before: (get score-before history-data),
+                score-after: (get score-after history-data),
+                amount: (get amount history-data),
+                loan-id: (get loan-id history-data),
+                timestamp: (get timestamp history-data),
+            })
+            (err ERR-HISTORY-NOT-FOUND)
+        )
+        (err ERR-HISTORY-NOT-FOUND)
+    )
 )
 
 (define-public (request-collateralized-loan
@@ -494,27 +521,35 @@
         (period uint)
     )
     (let (
-            (user-data (unwrap! (map-get? UserCreditScores user) {sum: u0, count: u0}))
+            (user-data (unwrap! (map-get? UserCreditScores user) {
+                sum: u0,
+                count: u0,
+            }))
             (current-score (get score user-data))
             (history-count (var-get history-counter))
             (target-block (- burn-block-height period))
         )
         (fold calculate-period-score
-            (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20)
-            {
-                user: user,
-                period: period,
-                sum: u0,
-                count: u0,
-                target-block: target-block,
-            }
-        )
+            (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18
+                u19 u20) {
+            user: user,
+            period: period,
+            sum: u0,
+            count: u0,
+            target-block: target-block,
+        })
     )
 )
 
 (define-private (calculate-period-score
         (index uint)
-        (data { user: principal, period: uint, sum: uint, count: uint, target-block: uint })
+        (data {
+            user: principal,
+            period: uint,
+            sum: uint,
+            count: uint,
+            target-block: uint,
+        })
     )
     (let ((history-entry (map-get? CreditHistory index)))
         (match history-entry
@@ -538,24 +573,32 @@
 
 (define-private (calculate-volatility (user principal))
     (let (
-            (user-data (unwrap! (map-get? UserCreditScores user) {max-score: u0, min-score: u850, count: u0}))
+            (user-data (unwrap! (map-get? UserCreditScores user) {
+                max-score: u0,
+                min-score: u850,
+                count: u0,
+            }))
             (current-score (get score user-data))
         )
         (fold calculate-volatility-helper
-            (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20)
-            {
-                user: user,
-                max-score: current-score,
-                min-score: current-score,
-                count: u0,
-            }
-        )
+            (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18
+                u19 u20) {
+            user: user,
+            max-score: current-score,
+            min-score: current-score,
+            count: u0,
+        })
     )
 )
 
 (define-private (calculate-volatility-helper
         (index uint)
-        (data { user: principal, max-score: uint, min-score: uint, count: uint })
+        (data {
+            user: principal,
+            max-score: uint,
+            min-score: uint,
+            count: uint,
+        })
     )
     (let ((history-entry (map-get? CreditHistory index)))
         (match history-entry
@@ -586,7 +629,10 @@
     )
 )
 
-(define-private (estimate-default-probability (score uint) (volatility uint))
+(define-private (estimate-default-probability
+        (score uint)
+        (volatility uint)
+    )
     (let (
             (base-risk (if (>= score LOW-RISK-THRESHOLD)
                 u5
@@ -645,15 +691,17 @@
                 (- (get max-score volatility) (get min-score volatility))
                 u0
             ),
-            trend-direction: (if (> current-score (if (> (get count rolling-30) u0)
-                (/ (get sum rolling-30) (get count rolling-30))
-                current-score
-            ))
+            trend-direction: (if (> current-score
+                    (if (> (get count rolling-30) u0)
+                        (/ (get sum rolling-30) (get count rolling-30))
+                        current-score
+                    ))
                 "UPWARD"
-                (if (< current-score (if (> (get count rolling-30) u0)
-                    (/ (get sum rolling-30) (get count rolling-30))
-                    current-score
-                ))
+                (if (< current-score
+                        (if (> (get count rolling-30) u0)
+                            (/ (get sum rolling-30) (get count rolling-30))
+                            current-score
+                        ))
                     "DOWNWARD"
                     "STABLE"
                 )
@@ -695,20 +743,18 @@
 (define-read-only (get-portfolio-analytics)
     (let (
             (user-list (fold collect-unique-users
-                (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20)
+                (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17
+                    u18 u19 u20)
                 (list)
             ))
-            (risk-stats (fold analyze-user-risk
-                user-list
-                {
-                    low-risk: u0,
-                    medium-risk: u0,
-                    high-risk: u0,
-                    critical-risk: u0,
-                    total-score: u0,
-                    user-count: u0,
-                }
-            ))
+            (risk-stats (fold analyze-user-risk user-list {
+                low-risk: u0,
+                medium-risk: u0,
+                high-risk: u0,
+                critical-risk: u0,
+                total-score: u0,
+                user-count: u0,
+            }))
         )
         (ok {
             total-users: (get user-count risk-stats),
@@ -743,7 +789,14 @@
 
 (define-private (analyze-user-risk
         (user principal)
-        (stats { low-risk: uint, medium-risk: uint, high-risk: uint, critical-risk: uint, total-score: uint, user-count: uint })
+        (stats {
+            low-risk: uint,
+            medium-risk: uint,
+            high-risk: uint,
+            critical-risk: uint,
+            total-score: uint,
+            user-count: uint,
+        })
     )
     (match (map-get? UserCreditScores user)
         user-data (let (
@@ -751,10 +804,26 @@
                 (risk-tier (categorize-risk-tier score))
             )
             {
-                low-risk: (+ (get low-risk stats) (if (is-eq risk-tier "LOW") u1 u0)),
-                medium-risk: (+ (get medium-risk stats) (if (is-eq risk-tier "MEDIUM") u1 u0)),
-                high-risk: (+ (get high-risk stats) (if (is-eq risk-tier "HIGH") u1 u0)),
-                critical-risk: (+ (get critical-risk stats) (if (is-eq risk-tier "CRITICAL") u1 u0)),
+                low-risk: (+ (get low-risk stats)
+                    (if (is-eq risk-tier "LOW")
+                        u1
+                        u0
+                    )),
+                medium-risk: (+ (get medium-risk stats)
+                    (if (is-eq risk-tier "MEDIUM")
+                        u1
+                        u0
+                    )),
+                high-risk: (+ (get high-risk stats)
+                    (if (is-eq risk-tier "HIGH")
+                        u1
+                        u0
+                    )),
+                critical-risk: (+ (get critical-risk stats)
+                    (if (is-eq risk-tier "CRITICAL")
+                        u1
+                        u0
+                    )),
                 total-score: (+ (get total-score stats) score),
                 user-count: (+ (get user-count stats) u1),
             }
@@ -765,7 +834,14 @@
 
 (define-private (calculate-portfolio-health
         (total-users uint)
-        (risk-stats { low-risk: uint, medium-risk: uint, high-risk: uint, critical-risk: uint, total-score: uint, user-count: uint })
+        (risk-stats {
+            low-risk: uint,
+            medium-risk: uint,
+            high-risk: uint,
+            critical-risk: uint,
+            total-score: uint,
+            user-count: uint,
+        })
     )
     (if (is-eq total-users u0)
         u100
@@ -775,9 +851,10 @@
                 (high-weight u2)
                 (critical-weight u1)
                 (weighted-score (+ (* (get low-risk risk-stats) low-weight)
-                                   (* (get medium-risk risk-stats) medium-weight)
-                                   (* (get high-risk risk-stats) high-weight)
-                                   (* (get critical-risk risk-stats) critical-weight)))
+                    (* (get medium-risk risk-stats) medium-weight)
+                    (* (get high-risk risk-stats) high-weight)
+                    (* (get critical-risk risk-stats) critical-weight)
+                ))
                 (max-possible (* total-users low-weight))
             )
             (if (> max-possible u0)
@@ -844,7 +921,10 @@
                     )
                 ),
                 trend-strength: (if (> volatility u0)
-                    (if (>= current rolling-30) (- current rolling-30) (- rolling-30 current))
+                    (if (>= current rolling-30)
+                        (- current rolling-30)
+                        (- rolling-30 current)
+                    )
                     u0
                 ),
                 recommendation: (if (< current MEDIUM-RISK-THRESHOLD)
@@ -860,7 +940,10 @@
     )
 )
 
-(define-read-only (calculate-risk-adjusted-rate (user principal) (base-amount uint))
+(define-read-only (calculate-risk-adjusted-rate
+        (user principal)
+        (base-amount uint)
+    )
     (match (get-risk-assessment user)
         risk-data (let (
                 (risk-rate (get risk-adjusted-rate risk-data))
